@@ -1,0 +1,60 @@
+# Шаблон CI. Включить, когда появится git remote.
+# Копировать в каталог проекта:
+#   mkdir -p .github/workflows
+#   cp agent_coder/templates/ci-template.yml .github/workflows/ci.yml
+# или: agent-coder scaffold --project <name> (делает это сам)
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # Кэш — uv'шный, а не pip'овый: зависимости ставит uv, pip в джобе не
+      # запускается, поэтому ~/.cache/pip не создаётся и post-job шаг
+      # setup-python падал с «Cache folder path is retrieved for pip but
+      # doesn't exist on disk».
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+          # uv.lock у нового проекта нет (зависимости фиксируются
+          # requirements-dev.txt), а по умолчанию setup-uv ищет **/uv.lock.
+          cache-dependency-glob: requirements-dev.txt
+
+      - name: Install
+        run: uv pip install --system -r requirements-dev.txt
+
+      - name: Ruff (lint + format)
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Mypy (types)
+        run: mypy
+
+      - name: Tests + coverage
+        run: pytest -q --cov --cov-report=term-missing
+
+      - name: Security checks
+        run: |
+          bandit -q -r .
+          pip-audit -r requirements-dev.txt
+
+      - name: Build package
+        run: python -m build

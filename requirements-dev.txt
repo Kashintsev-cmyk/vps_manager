@@ -1,0 +1,3 @@
+# Lock-файл (placeholder, не пин). Перегенерировать:
+#   uv pip compile --universal requirements-dev.in -o requirements-dev.txt
+-r requirements-dev.in
