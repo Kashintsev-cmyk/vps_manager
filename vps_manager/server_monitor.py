@@ -1,0 +1,218 @@
+"""Read-only server diagnostics using a fixed command allowlist."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Check:
+    """A predefined diagnostic check; arguments are never user-controlled."""
+
+    id: str
+    label: str
+    description: str
+    argv: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """Bounded result of running one diagnostic check."""
+
+    check: Check
+    output: str
+    returncode: int | None
+    error: str | None = None
+    timed_out: bool = False
+    truncated: bool = False
+
+
+CHECKS: tuple[Check, ...] = (
+    Check("disk", "Диск", "Использование файловых систем", ("df", "-h")),
+    Check("memory", "Память", "ОЗУ и swap", ("free", "-h")),
+    Check("load", "Нагрузка", "Load average и время работы", ("uptime",)),
+    Check(
+        "top_cpu",
+        "Процессы CPU",
+        "Процессы с наибольшей нагрузкой CPU",
+        ("ps", "-eo", "pid,comm,%cpu", "--sort=-%cpu"),
+    ),
+    Check(
+        "top_memory",
+        "Процессы памяти",
+        "Процессы с наибольшим потреблением памяти",
+        ("ps", "-eo", "pid,comm,%mem", "--sort=-%mem"),
+    ),
+    Check("kernel", "Ядро", "Версия ядра и архитектура", ("uname", "-srmo")),
+    Check("ports", "Порты", "Слушающие TCP/UDP сокеты", ("ss", "-tuln")),
+    Check(
+        "services",
+        "Сервисы",
+        "Активные системные службы",
+        (
+            "systemctl",
+            "list-units",
+            "--type=service",
+            "--state=running",
+            "--no-pager",
+            "--no-legend",
+        ),
+    ),
+    Check(
+        "failed_services",
+        "Ошибки служб",
+        "Службы в состоянии failed",
+        ("systemctl", "--failed", "--no-pager", "--no-legend"),
+    ),
+)
+
+_CHECK_BY_ID = {check.id: check for check in CHECKS}
+DEFAULT_TIMEOUT_SECONDS = 5.0
+MAX_TIMEOUT_SECONDS = 15.0
+MAX_OUTPUT_CHARS = 12_000
+DEFAULT_CPU_THRESHOLD = 85.0
+DEFAULT_MEMORY_THRESHOLD = 90.0
+DEFAULT_DISK_THRESHOLD = 90.0
+
+
+def cpu_usage_percent() -> float:
+    """Measure total CPU utilization over a short sampling window."""
+    with open("/proc/stat", encoding="ascii") as stat_file:
+        first = _cpu_times(stat_file.readline())
+    time.sleep(0.2)
+    with open("/proc/stat", encoding="ascii") as stat_file:
+        second = _cpu_times(stat_file.readline())
+
+    return _cpu_percent_from_times(first, second)
+
+
+def _cpu_times(line: str) -> tuple[int, ...]:
+    fields = line.split()
+    if not fields or fields[0] != "cpu" or len(fields) < 5:
+        raise RuntimeError("Could not read aggregate CPU counters from /proc/stat")
+    return tuple(int(value) for value in fields[1:])
+
+
+def _cpu_percent_from_times(first: tuple[int, ...], second: tuple[int, ...]) -> float:
+    total_delta = sum(second) - sum(first)
+    idle_delta = (second[3] + second[4]) - (first[3] + first[4])
+    if total_delta <= 0:
+        return 0.0
+    return max(0.0, min(100.0, 100.0 * (total_delta - idle_delta) / total_delta))
+
+
+def memory_usage_percent() -> float:
+    """Return used memory percentage from /proc/meminfo."""
+    values: dict[str, int] = {}
+    with open("/proc/meminfo", encoding="ascii") as meminfo:
+        for line in meminfo:
+            key, separator, value = line.partition(":")
+            if separator and key in {"MemTotal", "MemAvailable"}:
+                values[key] = int(value.strip().split()[0])
+    total = values.get("MemTotal", 0)
+    available = values.get("MemAvailable", 0)
+    if total <= 0:
+        raise RuntimeError("Could not read memory totals from /proc/meminfo")
+    return max(0.0, min(100.0, 100.0 * (total - available) / total))
+
+
+def disk_usage_percent(path: str = "/") -> float:
+    """Return disk utilization for a fixed, local mount path."""
+    usage = shutil.disk_usage(path)
+    return usage.used / usage.total * 100
+
+
+def failed_services_count() -> int:
+    """Return the number of failed systemd units without invoking a shell."""
+    completed = subprocess.run(
+        ("systemctl", "--failed", "--no-legend", "--no-pager"),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        shell=False,
+        timeout=DEFAULT_TIMEOUT_SECONDS,
+        cwd="/",
+        text=True,
+        errors="replace",
+    )
+    if completed.returncode != 0:
+        raise RuntimeError("Could not query failed systemd units")
+    return sum(bool(line.strip()) for line in completed.stdout.splitlines())
+
+
+def list_checks() -> tuple[Check, ...]:
+    """Return available checks in display order."""
+    return CHECKS
+
+
+def run_check(
+    check_id: str,
+    *,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+) -> CheckResult:
+    """Run one allowlisted read-only check; arbitrary commands are not accepted."""
+    check = _CHECK_BY_ID.get(check_id)
+    if check is None:
+        raise ValueError(f"Unknown diagnostic check: {check_id}")
+    if not 0 < timeout <= MAX_TIMEOUT_SECONDS:
+        raise ValueError(f"timeout must be between 0 and {MAX_TIMEOUT_SECONDS} seconds")
+
+    try:
+        completed = subprocess.run(
+            check.argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            shell=False,
+            timeout=timeout,
+            cwd="/",
+            text=True,
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired as exc:
+        output = _as_text(exc.stdout)
+        return CheckResult(
+            check=check,
+            output=_limit_output(output)[0],
+            returncode=None,
+            error=f"Проверка превысила таймаут {timeout:g} с.",
+            timed_out=True,
+            truncated=len(output) > MAX_OUTPUT_CHARS,
+        )
+    except OSError as exc:
+        return CheckResult(
+            check=check,
+            output="",
+            returncode=None,
+            error=f"Не удалось запустить проверку: {exc.strerror or exc.__class__.__name__}",
+        )
+
+    output, truncated = _limit_output(completed.stdout)
+    error = None
+    if completed.returncode:
+        stderr = _as_text(completed.stderr).strip()
+        error = stderr[:1000] if stderr else f"Команда завершилась с кодом {completed.returncode}."
+    return CheckResult(
+        check=check,
+        output=output,
+        returncode=completed.returncode,
+        error=error,
+        truncated=truncated,
+    )
+
+
+def _as_text(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode(errors="replace")
+    return value
+
+
+def _limit_output(output: str) -> tuple[str, bool]:
+    if len(output) <= MAX_OUTPUT_CHARS:
+        return output, False
+    return output[:MAX_OUTPUT_CHARS] + "\n… вывод сокращён", True
