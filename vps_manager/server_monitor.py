@@ -194,7 +194,11 @@ def run_check(
     error = None
     if completed.returncode:
         stderr = _as_text(completed.stderr).strip()
-        error = stderr[:1000] if stderr else f"Команда завершилась с кодом {completed.returncode}."
+        error = (
+            stderr[:1000]
+            if stderr
+            else f"Команда завершилась с кодом {completed.returncode}."
+        )
     return CheckResult(
         check=check,
         output=output,

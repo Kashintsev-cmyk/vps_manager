@@ -1,8 +1,4 @@
-# Шаблон CI. Включить, когда появится git remote.
-# Копировать в каталог проекта:
-#   mkdir -p .github/workflows
-#   cp agent_coder/templates/ci-template.yml .github/workflows/ci.yml
-# или: agent-coder scaffold --project <name> (делает это сам)
+# CI checks for this project.
 name: CI
 
 on:

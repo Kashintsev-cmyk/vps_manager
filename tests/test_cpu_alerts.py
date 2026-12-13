@@ -32,7 +32,9 @@ def test_cpu_usage_returns_zero_for_non_advancing_counters() -> None:
     assert _cpu_percent_from_times(counters, counters) == 0.0
 
 
-def test_memory_usage_percent_uses_mem_available(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_memory_usage_percent_uses_mem_available(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     meminfo = io.StringIO("MemTotal: 1000 kB\nMemAvailable: 250 kB\n")
     monkeypatch.setattr("builtins.open", lambda *args, **kwargs: meminfo)
 
@@ -55,6 +57,8 @@ def test_failed_services_count_uses_fixed_systemctl_command(
     completed = subprocess.CompletedProcess(
         args=[], returncode=0, stdout="a.service loaded failed failed\n", stderr=""
     )
-    monkeypatch.setattr(server_monitor.subprocess, "run", lambda *args, **kwargs: completed)
+    monkeypatch.setattr(
+        server_monitor.subprocess, "run", lambda *args, **kwargs: completed
+    )
 
     assert server_monitor.failed_services_count() == 1

@@ -6,12 +6,12 @@ import asyncio
 import contextlib
 import logging
 import os
-import subprocess
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
+    BotCommand,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -57,11 +57,17 @@ def _allowed_user_ids(raw: str | None) -> frozenset[int]:
             "Set TELEGRAM_USER_ID to comma-separated Telegram user IDs in .env"
         )
     try:
-        user_ids = frozenset(int(item) for item in raw.replace(" ", ",").split(",") if item)
+        user_ids = frozenset(
+            int(item) for item in raw.replace(" ", ",").split(",") if item
+        )
     except ValueError as exc:
-        raise RuntimeError("ALLOWED_TELEGRAM_IDS must contain numeric Telegram user IDs") from exc
+        raise RuntimeError(
+            "ALLOWED_TELEGRAM_IDS must contain numeric Telegram user IDs"
+        ) from exc
     if not user_ids or any(user_id <= 0 for user_id in user_ids):
-        raise RuntimeError("ALLOWED_TELEGRAM_IDS must contain positive Telegram user IDs")
+        raise RuntimeError(
+            "ALLOWED_TELEGRAM_IDS must contain positive Telegram user IDs"
+        )
     return user_ids
 
 
@@ -122,17 +128,53 @@ def _split_message(text: str) -> list[str]:
     return chunks
 
 
+def _is_private_chat_authorized(
+    user_id: int | None,
+    chat_id: int,
+    chat_type: str,
+    allowed_user_ids: frozenset[int],
+) -> bool:
+    return (
+        chat_type == ChatType.PRIVATE
+        and user_id is not None
+        and user_id == chat_id
+        and user_id in allowed_user_ids
+    )
+
+
+def _log_diagnostic_failure(check_id: str) -> str:
+    LOG.error("Server diagnostic failed: %s", check_id)
+    return "Не удалось выполнить проверку. Попробуйте позже."
+
+
 def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
     """Create handlers bound to the configured Telegram user allowlist."""
     dispatcher = Dispatcher()
+    bot_commands = [
+        BotCommand(command="start", description="Открыть меню проверок VPS"),
+        BotCommand(command="monitor", description="Показать проверки VPS"),
+        BotCommand(command="check", description="Запустить проверку по ID"),
+        BotCommand(command="alerts", description="Настроить уведомления"),
+    ]
 
-    async def is_allowed(user_id: int | None) -> bool:
-        return user_id is not None and user_id in allowed_user_ids
+    async def register_commands(bot: Bot) -> None:
+        await bot.set_my_commands(bot_commands)
+
+    dispatcher.startup.register(register_commands)
+
+    async def is_allowed(user_id: int | None, chat_id: int, chat_type: str) -> bool:
+        return _is_private_chat_authorized(
+            user_id, chat_id, chat_type, allowed_user_ids
+        )
 
     async def send_menu(message: Message) -> None:
         if message.chat.type != ChatType.PRIVATE:
             return
-        if not await is_allowed(message.from_user.id if message.from_user else None):
+        if not await is_allowed(
+            message.from_user.id if message.from_user else None,
+            message.chat.id,
+            message.chat.type,
+        ):
             await message.answer("Доступ запрещён.")
             return
         await message.answer(
@@ -145,7 +187,9 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
     alert_high_since: dict[str, float | None] = dict.fromkeys(ALERT_NAMES)
     alert_active: dict[str, bool] = dict.fromkeys(ALERT_NAMES, False)
     cpu_threshold = _cpu_alert_threshold()
-    memory_threshold = _threshold_from_env("MEMORY_ALERT_THRESHOLD", DEFAULT_MEMORY_THRESHOLD)
+    memory_threshold = _threshold_from_env(
+        "MEMORY_ALERT_THRESHOLD", DEFAULT_MEMORY_THRESHOLD
+    )
     disk_threshold = _threshold_from_env("DISK_ALERT_THRESHOLD", DEFAULT_DISK_THRESHOLD)
     alert_task: asyncio.Task[None] | None = None
 
@@ -176,22 +220,26 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
                 text = text[: TELEGRAM_MESSAGE_LIMIT - 30] + "\n… результат сокращён"
             await message.edit_text(text, reply_markup=_back_keyboard())
         except Exception:
-            LOG.exception("Server diagnostic failed: %s", check_id)
+            text = _log_diagnostic_failure(check_id)
             if active_requests.get(key) == request_id:
                 try:
                     await message.edit_text(
-                        "Не удалось выполнить проверку. Попробуйте позже.",
+                        text,
                         reply_markup=_back_keyboard(),
                     )
                 except Exception:
-                    LOG.exception("Could not update diagnostic message")
+                    LOG.error("Could not update diagnostic message")
 
     @dispatcher.message(Command("alerts"))
     async def alerts_handler(message: Message, command: CommandObject) -> None:
         nonlocal alerts_enabled, alert_high_since, alert_active, alert_task
         if message.chat.type != ChatType.PRIVATE:
             return
-        if not await is_allowed(message.from_user.id if message.from_user else None):
+        if not await is_allowed(
+            message.from_user.id if message.from_user else None,
+            message.chat.id,
+            message.chat.type,
+        ):
             await message.answer("Доступ запрещён.")
             return
 
@@ -199,7 +247,11 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
         parts = action.split()
         if parts[0] in {"on", "off"}:
             should_enable = parts[0] == "on"
-            selected = set(ALERT_NAMES) if len(parts) == 1 or parts[1] == "all" else set(parts[1:])
+            selected = (
+                set(ALERT_NAMES)
+                if len(parts) == 1 or parts[1] == "all"
+                else set(parts[1:])
+            )
             unknown = selected - set(ALERT_NAMES)
             if unknown:
                 await message.answer(
@@ -222,7 +274,9 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
                     with contextlib.suppress(asyncio.CancelledError):
                         await alert_task
                     alert_task = None
-                await message.answer(f"🔕 Оповещения выключены: {', '.join(sorted(selected))}.")
+                await message.answer(
+                    f"🔕 Оповещения выключены: {', '.join(sorted(selected))}."
+                )
         elif parts[0] == "status":
             enabled = ", ".join(sorted(alerts_enabled)) or "нет"
             await message.answer(
@@ -238,14 +292,24 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
 
     async def alert_loop() -> None:
         readers = {
-            "cpu": (cpu_usage_percent, cpu_threshold, CPU_ALERT_RECOVERY_THRESHOLD, "%"),
+            "cpu": (
+                cpu_usage_percent,
+                cpu_threshold,
+                CPU_ALERT_RECOVERY_THRESHOLD,
+                "%",
+            ),
             "memory": (
                 memory_usage_percent,
                 memory_threshold,
                 MEMORY_ALERT_RECOVERY_THRESHOLD,
                 "%",
             ),
-            "disk": (disk_usage_percent, disk_threshold, DISK_ALERT_RECOVERY_THRESHOLD, "%"),
+            "disk": (
+                disk_usage_percent,
+                disk_threshold,
+                DISK_ALERT_RECOVERY_THRESHOLD,
+                "%",
+            ),
         }
         while True:
             await asyncio.sleep(CPU_ALERT_INTERVAL_SECONDS)
@@ -255,8 +319,10 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
                     continue
                 try:
                     value = await asyncio.to_thread(reader)
-                except (OSError, RuntimeError, ValueError):
-                    LOG.exception("Could not sample %s for alert", name)
+                except Exception as exc:
+                    LOG.error(
+                        "Could not sample %s for alert (%s)", name, type(exc).__name__
+                    )
                     continue
                 if value >= threshold:
                     if alert_high_since[name] is None:
@@ -276,13 +342,18 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
                     alert_high_since[name] = None
                     if alert_active[name] and value < recovery:
                         alert_active[name] = False
-                        await notify_users(f"✅ {name.upper()} нормализовался: {value:.1f}{unit}.")
+                        await notify_users(
+                            f"✅ {name.upper()} нормализовался: {value:.1f}{unit}."
+                        )
 
             if "services" in alerts_enabled:
                 try:
                     failed = await asyncio.to_thread(failed_services_count)
-                except (OSError, RuntimeError, subprocess.SubprocessError):
-                    LOG.exception("Could not query failed services for alert")
+                except Exception as exc:
+                    LOG.error(
+                        "Could not query failed services for alert (%s)",
+                        type(exc).__name__,
+                    )
                     continue
                 if failed:
                     if alert_high_since["services"] is None:
@@ -294,7 +365,9 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
                         and now - started_at >= ALERT_CONFIRMATION_SECONDS
                     ):
                         alert_active["services"] = True
-                        await notify_users(f"⚠️ В состоянии failed обнаружено служб: {failed}.")
+                        await notify_users(
+                            f"⚠️ В состоянии failed обнаружено служб: {failed}."
+                        )
                 else:
                     alert_high_since["services"] = None
                     if alert_active["services"]:
@@ -305,8 +378,8 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
         for user_id in allowed_user_ids:
             try:
                 await bot.send_message(user_id, text)
-            except Exception:
-                LOG.exception("Could not send monitoring alert")
+            except Exception as exc:
+                LOG.error("Could not send monitoring alert (%s)", type(exc).__name__)
 
     @dispatcher.message(Command("start"))
     async def start_handler(message: Message) -> None:
@@ -318,7 +391,11 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
 
     @dispatcher.message(Command("check"))
     async def check_handler(message: Message, command: CommandObject) -> None:
-        if not await is_allowed(message.from_user.id if message.from_user else None):
+        if not await is_allowed(
+            message.from_user.id if message.from_user else None,
+            message.chat.id,
+            message.chat.type,
+        ):
             await message.answer("Доступ запрещён.")
             return
         check_id = (command.args or "").strip()
@@ -329,7 +406,14 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
 
     @dispatcher.callback_query(F.data.startswith("check:"))
     async def check_callback(query: CallbackQuery) -> None:
-        if not await is_allowed(query.from_user.id):
+        if not query.message or not isinstance(query.message, Message):
+            await query.answer(
+                "Сообщение недоступно. Отправьте /monitor.", show_alert=True
+            )
+            return
+        if not await is_allowed(
+            query.from_user.id, query.message.chat.id, query.message.chat.type
+        ):
             await query.answer("Доступ запрещён.", show_alert=True)
             return
         check_id = (query.data or "").removeprefix("check:")
@@ -342,11 +426,20 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
             await query.answer()
             await run_and_edit(query.message, check_id)
         else:
-            await query.answer("Сообщение недоступно. Отправьте /monitor.", show_alert=True)
+            await query.answer(
+                "Сообщение недоступно. Отправьте /monitor.", show_alert=True
+            )
 
     @dispatcher.callback_query(F.data == "menu")
     async def menu_callback(query: CallbackQuery) -> None:
-        if not await is_allowed(query.from_user.id):
+        if not query.message or not isinstance(query.message, Message):
+            await query.answer(
+                "Сообщение недоступно. Отправьте /monitor.", show_alert=True
+            )
+            return
+        if not await is_allowed(
+            query.from_user.id, query.message.chat.id, query.message.chat.type
+        ):
             await query.answer("Доступ запрещён.", show_alert=True)
             return
         if query.message and isinstance(query.message, Message):
@@ -358,11 +451,17 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
                 reply_markup=_keyboard(),
             )
         else:
-            await query.answer("Сообщение недоступно. Отправьте /monitor.", show_alert=True)
+            await query.answer(
+                "Сообщение недоступно. Отправьте /monitor.", show_alert=True
+            )
 
     @dispatcher.message()
     async def fallback_handler(message: Message) -> None:
-        if await is_allowed(message.from_user.id if message.from_user else None):
+        if await is_allowed(
+            message.from_user.id if message.from_user else None,
+            message.chat.id,
+            message.chat.type,
+        ):
             await message.answer("Используйте /monitor, чтобы выбрать проверку.")
         else:
             await message.answer("Доступ запрещён.")
@@ -392,14 +491,18 @@ async def run_bot() -> None:
     dispatcher = create_dispatcher(allowed_user_ids, bot)
     try:
         LOG.info("Starting read-only VPS monitoring bot")
-        await dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types())
+        await dispatcher.start_polling(
+            bot, allowed_updates=dispatcher.resolve_used_update_types()
+        )
     finally:
         await dispatcher.emit_shutdown()
         await bot.session.close()
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
     asyncio.run(run_bot())
 
 

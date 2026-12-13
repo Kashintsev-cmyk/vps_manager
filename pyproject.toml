@@ -3,6 +3,10 @@ name = "vps_manager"
 version = "0.1.0"
 description = ""
 requires-python = ">=3.12"
+dependencies = [
+    "aiogram>=3.13,<4",
+    "python-dotenv>=1.0,<2",
+]
 license = "LicenseRef-Proprietary"
 
 [build-system]
