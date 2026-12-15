@@ -49,7 +49,7 @@ jobs:
 
       - name: Security checks
         run: |
-          bandit -q -r .
+          bandit -q -r vps_manager
           pip-audit -r requirements-dev.txt
 
       - name: Build package

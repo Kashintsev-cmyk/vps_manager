@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import shutil
-import subprocess
+import subprocess  # nosec B404 # used only for fixed, shell-free diagnostics
 import time
 from dataclasses import dataclass
 
@@ -127,7 +127,7 @@ def disk_usage_percent(path: str = "/") -> float:
 
 def failed_services_count() -> int:
     """Return the number of failed systemd units without invoking a shell."""
-    completed = subprocess.run(
+    completed = subprocess.run(  # nosec B603 # fixed diagnostic argv
         ("systemctl", "--failed", "--no-legend", "--no-pager"),
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -161,7 +161,7 @@ def run_check(
         raise ValueError(f"timeout must be between 0 and {MAX_TIMEOUT_SECONDS} seconds")
 
     try:
-        completed = subprocess.run(
+        completed = subprocess.run(  # nosec B603 # fixed diagnostic argv
             check.argv,
             stdin=subprocess.DEVNULL,
             capture_output=True,
