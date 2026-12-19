@@ -71,12 +71,17 @@ def _scan_directory(
     return CleanupSummary(category, count, size, incomplete, True)
 
 
+# Fixed scan targets: the scan is read-only and never creates files here.
+TMP_DIR = "/tmp"  # nosec B108 # fixed path, read-only scan, nothing is written
+VAR_TMP_DIR = "/var/tmp"  # nosec B108 # fixed path, read-only scan
+
+
 def cleanup_summary() -> tuple[CleanupSummary, ...]:
     """Fixed paths; report only aggregate metadata as candidates for review."""
     return (
         _scan_directory("/var/cache/apt/archives", "APT package cache", suffix=".deb"),
-        _scan_directory("/tmp", "Old temporary files", min_age=OLD_TEMP_SECONDS),
-        _scan_directory("/var/tmp", "Old /var/tmp files", min_age=OLD_TEMP_SECONDS),
+        _scan_directory(TMP_DIR, "Old temporary files", min_age=OLD_TEMP_SECONDS),
+        _scan_directory(VAR_TMP_DIR, "Old /var/tmp files", min_age=OLD_TEMP_SECONDS),
     )
 
 
