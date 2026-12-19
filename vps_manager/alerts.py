@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -136,3 +136,22 @@ class AlertSettings:
             LOG.error("Could not save alert settings (%s)", type(exc).__name__)
             return False
         return True
+
+
+def alert_summary(
+    enabled: Iterable[str],
+    trackers: Mapping[str, AlertTracker],
+    specs: Sequence[AlertSpec],
+    events: Iterable[Mapping[str, object]],
+) -> dict[str, object]:
+    """Alert context for owner-requested LLM analysis: names and numbers only."""
+    return {
+        "enabled": sorted(enabled),
+        "firing_now": sorted(
+            name for name, tracker in trackers.items() if tracker.active
+        ),
+        "thresholds_percent": {
+            spec.name: spec.threshold for spec in specs if spec.name != "services"
+        },
+        "events_since_bot_restart": [dict(event) for event in events],
+    }

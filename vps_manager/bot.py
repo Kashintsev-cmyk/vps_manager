@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from vps_manager.alerts import (
     AlertSettings,
     AlertSpec,
     AlertTracker,
+    alert_summary,
     default_state_path,
     percent_spec,
     services_spec,
@@ -229,6 +231,7 @@ def create_dispatcher(
     disk_threshold = _threshold_from_env("DISK_ALERT_THRESHOLD", DEFAULT_DISK_THRESHOLD)
     alert_task: asyncio.Task[None] | None = None
     analysis_lock = asyncio.Lock()
+    alert_events: deque[dict[str, object]] = deque(maxlen=20)
     last_analysis_request: float | None = None
 
     def next_request_id(message: Message) -> tuple[tuple[int, int], int]:
@@ -386,6 +389,14 @@ def create_dispatcher(
                     continue
                 notification = tracker.update(spec, value, now)
                 if notification:
+                    alert_events.append(
+                        {
+                            "at_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+                            "alert": spec.name,
+                            "state": "firing" if tracker.active else "resolved",
+                            "value": round(value, 1),
+                        }
+                    )
                     await notify_users(notification)
 
     async def restore_alerts(*_: object) -> None:
@@ -641,6 +652,9 @@ def create_dispatcher(
                 async with diagnostic_semaphore:
                     await wait_for_diagnostic_slot()
                     snapshot = await asyncio.to_thread(collect_snapshot)
+                    snapshot["alerts"] = alert_summary(
+                        alerts_enabled, trackers, alert_specs(), alert_events
+                    )
                 answer = await ask(config, question, snapshot)
             except AnalysisError as exc:
                 await message.answer(str(exc))

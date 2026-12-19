@@ -33,6 +33,7 @@ class AnalysisConfig:
     url: str
     model: str
     api_key: str = field(repr=False)
+    reasoning_effort: str = ""
 
     @classmethod
     def from_env(cls) -> AnalysisConfig | None:
@@ -58,12 +59,15 @@ class AnalysisConfig:
         except ValueError:
             valid = False
             local = False
+        effort = os.getenv("LLM_REASONING_EFFORT", "").strip().lower()
+        if effort and not (effort.isalpha() and len(effort) <= 16):
+            raise AnalysisError("Проверьте LLM_REASONING_EFFORT в .env.")
         if not valid or not model or (not local and not key):
             raise AnalysisError(
                 "Проверьте LLM_URL, LLM_MODEL и LLM_API_KEY в .env. "
                 "Разрешён HTTPS или HTTP для loopback."
             )
-        return cls(url, model, key)
+        return cls(url, model, key, effort)
 
 
 def build_payload(
@@ -83,7 +87,11 @@ def build_payload(
             },
         ],
         "max_completion_tokens": 3500,
-        **({"reasoning_effort": "low"} if config.model == "openai/gpt-6-luna" else {}),
+        **(
+            {"reasoning_effort": config.reasoning_effort}
+            if config.reasoning_effort
+            else {}
+        ),
         "stream": False,
     }
 

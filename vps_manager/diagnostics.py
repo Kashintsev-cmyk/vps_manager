@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import stat
 import time
 from collections.abc import Callable
@@ -13,6 +12,7 @@ from datetime import UTC, datetime
 from vps_manager.resource_metrics import collect_resource_details
 from vps_manager.server_monitor import (
     cpu_usage_percent,
+    disk_usage_percent,
     failed_services_count,
     memory_usage_percent,
     system_uptime_seconds,
@@ -114,26 +114,15 @@ def _safe(reader: Callable[[], int | float]) -> int | float | None:
         return None
 
 
-def _swap_usage() -> float:
-    values: dict[str, int] = {}
-    with open("/proc/meminfo", encoding="ascii") as source:
-        for line in source:
-            key, _, value = line.partition(":")
-            if key in {"SwapTotal", "SwapFree"}:
-                values[key] = int(value.split()[0])
-    total, free = values["SwapTotal"], values["SwapFree"]
-    return round(100 * (total - free) / total, 1) if total else 0.0
-
-
 def collect_snapshot() -> dict[str, object]:
     """No file names, usernames, process names, IP addresses, or logs."""
     disk_percent: float | None
     free_mib: float | None
     try:
-        usage = shutil.disk_usage("/")
-        disk_percent = round(usage.used / usage.total * 100, 1)
-        free_mib = round(usage.free / 1024**2, 1)
-    except (OSError, ZeroDivisionError):
+        stats = os.statvfs("/")
+        disk_percent = round(disk_usage_percent("/"), 1)
+        free_mib = round(stats.f_bavail * stats.f_frsize / 1024**2, 1)
+    except (OSError, RuntimeError):
         disk_percent = None
         free_mib = None
     return {
