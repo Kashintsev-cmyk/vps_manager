@@ -37,3 +37,4 @@ htmlcov/
 
 # NOTE: AGENTS.md is intentionally NOT ignored — it is a template file
 # shipped in agent_coder/templates/ and must be tracked in new projects.
+state/

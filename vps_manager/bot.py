@@ -7,6 +7,7 @@ import contextlib
 import logging
 import os
 from datetime import UTC, datetime
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatType
@@ -20,6 +21,15 @@ from aiogram.types import (
 )
 from dotenv import load_dotenv
 
+from vps_manager.alerts import (
+    ALERT_NAMES,
+    AlertSettings,
+    AlertSpec,
+    AlertTracker,
+    default_state_path,
+    percent_spec,
+    services_spec,
+)
 from vps_manager.analysis import (
     MAX_QUESTION_CHARS,
     AnalysisConfig,
@@ -51,7 +61,6 @@ CPU_ALERT_RECOVERY_THRESHOLD = 75.0
 MEMORY_ALERT_RECOVERY_THRESHOLD = 80.0
 DISK_ALERT_RECOVERY_THRESHOLD = 85.0
 SERVICES_ALERT_RECOVERY_SECONDS = 300
-ALERT_NAMES = ("cpu", "memory", "disk", "services")
 
 
 def _first_env(*names: str) -> str | None:
@@ -162,7 +171,11 @@ def _log_diagnostic_failure(check_id: str) -> str:
     return "Не удалось выполнить проверку. Попробуйте позже."
 
 
-def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
+def create_dispatcher(
+    allowed_user_ids: frozenset[int],
+    bot: Bot,
+    state_path: Path | None = None,
+) -> Dispatcher:
     """Create handlers bound to the configured Telegram user allowlist."""
     dispatcher = Dispatcher()
     bot_commands = [
@@ -206,9 +219,9 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
     diagnostic_semaphore = asyncio.Semaphore(1)
     last_diagnostic_request = 0.0
     diagnostic_min_interval = 2.0
-    alerts_enabled: set[str] = set()
-    alert_high_since: dict[str, float | None] = dict.fromkeys(ALERT_NAMES)
-    alert_active: dict[str, bool] = dict.fromkeys(ALERT_NAMES, False)
+    alert_settings = AlertSettings(state_path or default_state_path())
+    alerts_enabled: set[str] = alert_settings.load()
+    trackers = {name: AlertTracker(ALERT_CONFIRMATION_SECONDS) for name in ALERT_NAMES}
     cpu_threshold = _cpu_alert_threshold()
     memory_threshold = _threshold_from_env(
         "MEMORY_ALERT_THRESHOLD", DEFAULT_MEMORY_THRESHOLD
@@ -273,7 +286,7 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
 
     @dispatcher.message(Command("alerts"))
     async def alerts_handler(message: Message, command: CommandObject) -> None:
-        nonlocal alerts_enabled, alert_high_since, alert_active, alert_task
+        nonlocal alert_task
         if message.chat.type != ChatType.PRIVATE:
             return
         if not await is_allowed(
@@ -301,15 +314,16 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
                 return
             if should_enable:
                 alerts_enabled.update(selected)
+                alert_settings.save(alerts_enabled)
                 if alert_task is None or alert_task.done():
                     alert_task = asyncio.create_task(alert_loop())
                 labels = ", ".join(sorted(selected))
                 await message.answer(f"✅ Оповещения включены: {labels}.")
             else:
                 alerts_enabled.difference_update(selected)
+                alert_settings.save(alerts_enabled)
                 for name in selected:
-                    alert_high_since[name] = None
-                    alert_active[name] = False
+                    trackers[name].reset()
                 if not alerts_enabled and alert_task is not None:
                     alert_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -331,91 +345,55 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
                 "или /alerts status."
             )
 
-    async def alert_loop() -> None:
-        readers = {
-            "cpu": (
-                cpu_usage_percent,
-                cpu_threshold,
-                min(CPU_ALERT_RECOVERY_THRESHOLD, cpu_threshold * 0.95),
-                "%",
+    def alert_specs() -> list[AlertSpec]:
+        return [
+            percent_spec(
+                "cpu", cpu_usage_percent, cpu_threshold, CPU_ALERT_RECOVERY_THRESHOLD
             ),
-            "memory": (
+            percent_spec(
+                "memory",
                 memory_usage_percent,
                 memory_threshold,
-                min(MEMORY_ALERT_RECOVERY_THRESHOLD, memory_threshold * 0.95),
-                "%",
+                MEMORY_ALERT_RECOVERY_THRESHOLD,
             ),
-            "disk": (
+            percent_spec(
+                "disk",
                 disk_usage_percent,
                 disk_threshold,
-                min(DISK_ALERT_RECOVERY_THRESHOLD, disk_threshold * 0.95),
-                "%",
+                DISK_ALERT_RECOVERY_THRESHOLD,
             ),
-        }
+            services_spec(failed_services_count),
+        ]
+
+    async def alert_loop() -> None:
+        specs = alert_specs()
         while True:
             await asyncio.sleep(CPU_ALERT_INTERVAL_SECONDS)
             now = asyncio.get_running_loop().time()
-            for name, (reader, threshold, recovery, unit) in readers.items():
-                if name not in alerts_enabled:
+            for spec in specs:
+                if spec.name not in alerts_enabled:
                     continue
+                tracker = trackers[spec.name]
                 try:
-                    value = await asyncio.to_thread(reader)
+                    value = await asyncio.to_thread(spec.read)
                 except Exception as exc:
-                    alert_high_since[name] = None
+                    tracker.on_error()
                     LOG.error(
-                        "Could not sample %s for alert (%s)", name, type(exc).__name__
-                    )
-                    continue
-                if value >= threshold:
-                    if alert_high_since[name] is None:
-                        alert_high_since[name] = now
-                    started_at = alert_high_since[name]
-                    if (
-                        not alert_active[name]
-                        and started_at is not None
-                        and now - started_at >= ALERT_CONFIRMATION_SECONDS
-                    ):
-                        alert_active[name] = True
-                        await notify_users(
-                            f"⚠️ {name.upper()} выше порога: {value:.1f}{unit} "
-                            f"(порог {threshold:g}{unit}, не менее 5 минут)."
-                        )
-                else:
-                    alert_high_since[name] = None
-                    if alert_active[name] and value < recovery:
-                        alert_active[name] = False
-                        await notify_users(
-                            f"✅ {name.upper()} нормализовался: {value:.1f}{unit}."
-                        )
-
-            if "services" in alerts_enabled:
-                try:
-                    failed = await asyncio.to_thread(failed_services_count)
-                except Exception as exc:
-                    alert_high_since["services"] = None
-                    LOG.error(
-                        "Could not query failed services for alert (%s)",
+                        "Could not sample %s for alert (%s)",
+                        spec.name,
                         type(exc).__name__,
                     )
                     continue
-                if failed:
-                    if alert_high_since["services"] is None:
-                        alert_high_since["services"] = now
-                    started_at = alert_high_since["services"]
-                    if (
-                        not alert_active["services"]
-                        and started_at is not None
-                        and now - started_at >= ALERT_CONFIRMATION_SECONDS
-                    ):
-                        alert_active["services"] = True
-                        await notify_users(
-                            f"⚠️ В состоянии failed обнаружено служб: {failed}."
-                        )
-                else:
-                    alert_high_since["services"] = None
-                    if alert_active["services"]:
-                        alert_active["services"] = False
-                        await notify_users("✅ Failed-сервисов больше нет.")
+                notification = tracker.update(spec, value, now)
+                if notification:
+                    await notify_users(notification)
+
+    async def restore_alerts(*_: object) -> None:
+        nonlocal alert_task
+        if alerts_enabled and alert_task is None:
+            alert_task = asyncio.create_task(alert_loop())
+
+    dispatcher.startup.register(restore_alerts)
 
     async def notify_users(text: str) -> None:
         for user_id in allowed_user_ids:
