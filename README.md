@@ -40,8 +40,13 @@ Read-only мониторинг одного VPS через Telegram или CLI. 
 ## Структура
 
     vps_manager/
-      bot.py              # Telegram-хендлеры и цикл алертов
+      bot.py              # сборка диспетчера и точка входа
+      handlers/           # Telegram-хендлеры по темам (monitor, alerts, analyze)
+      context.py          # доступ, ограничитель диагностик, отправка результатов
+      alert_service.py    # фоновый цикл алертов: состояние, события, задача
       alerts.py           # правила алертов, трекер состояний, настройки
+      config.py           # чтение .env и проверка значений
+      ui.py               # клавиатуры и форматирование сообщений
       server_monitor.py   # read-only проверки и метрики
       diagnostics.py      # снимок и кандидаты на очистку для /analyze
       analysis.py         # клиент LLM (по запросу)

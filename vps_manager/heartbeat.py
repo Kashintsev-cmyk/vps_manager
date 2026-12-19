@@ -9,6 +9,7 @@ never logged or echoed in errors.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 from collections.abc import Awaitable, Callable
@@ -100,3 +101,22 @@ async def heartbeat_loop(
             LOG.info("Heartbeat ping restored")
         failing = not ok
         await sleep(config.interval_seconds)
+
+
+class HeartbeatRunner:
+    """Owns the optional heartbeat task: start once, stop on shutdown."""
+
+    def __init__(self, config: HeartbeatConfig | None) -> None:
+        self._config = config
+        self._task: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        if self._config is not None and self._task is None:
+            self._task = asyncio.create_task(heartbeat_loop(self._config))
+
+    async def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task

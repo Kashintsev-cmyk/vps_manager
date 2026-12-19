@@ -10,10 +10,11 @@ from aiogram.enums import ChatType
 from aiogram.filters import CommandObject
 from aiogram.types import CallbackQuery, Chat, Message, User
 
-from vps_manager import bot as bot_module
+from vps_manager import alert_service
 from vps_manager.alerts import percent_spec, services_spec
-from vps_manager.bot import _detail_keyboard, create_dispatcher
+from vps_manager.bot import create_dispatcher
 from vps_manager.server_monitor import CheckResult, list_checks
+from vps_manager.ui import detail_keyboard
 
 DETAIL_CHECKS = {"top_cpu", "top_memory", "disk", "failed_services"}
 
@@ -33,7 +34,7 @@ def test_specs_carry_their_detail_check() -> None:
 
 def test_detail_keyboard_callback_fits_telegram_limit() -> None:
     for check_id in DETAIL_CHECKS:
-        button = _detail_keyboard(check_id).inline_keyboard[0][0]
+        button = detail_keyboard(check_id).inline_keyboard[0][0]
 
         assert button.callback_data == f"detail:{check_id}"
         assert len(button.callback_data.encode()) <= 64
@@ -97,7 +98,7 @@ async def test_detail_callback_sends_check_result_as_new_message() -> None:
         check=check, output="PID COMM %CPU\n1 python 99.0", returncode=0
     )
 
-    with patch("vps_manager.bot.run_check", return_value=result):
+    with patch("vps_manager.context.run_check", return_value=result):
         await handler(query)  # type: ignore[operator]
 
     query.answer.assert_awaited_once_with()
@@ -132,9 +133,9 @@ async def test_firing_alert_has_detail_button_and_resolution_does_not(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     reading = {"cpu": 99.0}
-    monkeypatch.setattr(bot_module, "ALERT_CONFIRMATION_SECONDS", 0)
-    monkeypatch.setattr(bot_module, "CPU_ALERT_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr(bot_module, "cpu_usage_percent", lambda: reading["cpu"])
+    monkeypatch.setattr(alert_service, "ALERT_CONFIRMATION_SECONDS", 0)
+    monkeypatch.setattr(alert_service, "CPU_ALERT_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(alert_service, "cpu_usage_percent", lambda: reading["cpu"])
     bot = AsyncMock()
     dispatcher = create_dispatcher(frozenset({123}), bot)
     message = AsyncMock(spec=Message)
@@ -159,4 +160,4 @@ async def test_firing_alert_has_detail_button_and_resolution_does_not(
         assert "нормализовался" in resolved.args[1]
         assert resolved.kwargs["reply_markup"] is None
     finally:
-        await _handler(dispatcher, "shutdown_alert_task")()  # type: ignore[operator]
+        await _handler(dispatcher, "shutdown_background_tasks")()  # type: ignore[operator]
