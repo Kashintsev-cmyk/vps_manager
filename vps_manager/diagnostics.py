@@ -15,6 +15,7 @@ from vps_manager.server_monitor import (
     disk_usage_percent,
     failed_services_count,
     memory_usage_percent,
+    monitored_disk_path,
     system_uptime_seconds,
 )
 
@@ -125,7 +126,7 @@ def collect_snapshot() -> dict[str, object]:
     free_mib: float | None
     try:
         stats = os.statvfs("/")
-        disk_percent = round(disk_usage_percent("/"), 1)
+        disk_percent = round(disk_usage_percent(monitored_disk_path()), 1)
         free_mib = round(stats.f_bavail * stats.f_frsize / 1024**2, 1)
     except (OSError, RuntimeError):
         disk_percent = None

@@ -17,6 +17,7 @@ from vps_manager.alerts import (
     alert_summary,
     default_state_path,
     percent_spec,
+    reboot_spec,
     services_spec,
 )
 from vps_manager.config import cpu_alert_threshold, threshold_from_env
@@ -28,6 +29,8 @@ from vps_manager.server_monitor import (
     disk_usage_percent,
     failed_service_names,
     memory_usage_percent,
+    monitored_disk_path,
+    reboot_required_packages,
 )
 from vps_manager.ui import detail_keyboard
 
@@ -57,6 +60,7 @@ class AlertService:
         self.disk_threshold = threshold_from_env(
             "DISK_ALERT_THRESHOLD", DEFAULT_DISK_THRESHOLD
         )
+        self.disk_path = monitored_disk_path()
         self.events: deque[dict[str, object]] = deque(maxlen=MAX_EVENTS)
         self._task: asyncio.Task[None] | None = None
 
@@ -86,6 +90,7 @@ class AlertService:
                 detail_check="disk",
             ),
             services_spec(failed_service_names),
+            reboot_spec(reboot_required_packages),
         ]
 
     def summary(self) -> dict[str, object]:
@@ -96,7 +101,7 @@ class AlertService:
         enabled = ", ".join(sorted(self.enabled)) or "нет"
         return (
             f"Включены: {enabled}. Порог CPU {self.cpu_threshold:g}%, "
-            f"RAM {self.memory_threshold:g}%, диск / {self.disk_threshold:g}%; "
+            f"RAM {self.memory_threshold:g}%, диск {self.disk_path} {self.disk_threshold:g}%; "
             "проверка раз в минуту, подтверждение 5 минут."
         )
 

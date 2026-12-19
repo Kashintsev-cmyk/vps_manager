@@ -15,6 +15,7 @@ from vps_manager.config import allowed_user_ids, first_env
 from vps_manager.context import BotContext
 from vps_manager.handlers import register_all
 from vps_manager.heartbeat import HeartbeatConfig, HeartbeatRunner
+from vps_manager.server_monitor import network_check_target
 
 LOG = logging.getLogger(__name__)
 BOT_COMMANDS = [
@@ -36,6 +37,7 @@ def create_dispatcher(
     state_path: Path | None = None,
 ) -> Dispatcher:
     """Create handlers bound to the configured Telegram user allowlist."""
+    network_check_target()  # fail fast on a malformed NETWORK_CHECK_TARGET
     dispatcher = Dispatcher()
     ctx = BotContext(bot, allowed_ids)
     alerts = AlertService(ctx, state_path)

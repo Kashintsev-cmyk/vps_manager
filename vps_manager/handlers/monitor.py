@@ -17,6 +17,7 @@ from vps_manager.server_monitor import (
     disk_usage_percent,
     list_checks,
     memory_usage_percent,
+    monitored_disk_path,
     network_reachability,
     system_uptime_seconds,
 )
@@ -84,7 +85,7 @@ def register(dispatcher: Dispatcher, ctx: BotContext) -> None:
         metrics = (
             ("CPU", cpu_usage_percent, "%"),
             ("RAM", memory_usage_percent, "%"),
-            ("Диск /", disk_usage_percent, "%"),
+            (f"Диск {monitored_disk_path()}", disk_usage_percent, "%"),
             ("Uptime", system_uptime_seconds, "с"),
         )
         lines = [f"Состояние локального VPS · измерено {measured_at()}"]

@@ -12,7 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 LOG = logging.getLogger(__name__)
-ALERT_NAMES = ("cpu", "memory", "disk", "services")
+ALERT_NAMES = ("cpu", "memory", "disk", "services", "reboot")
+PERCENT_ALERT_NAMES = ("cpu", "memory", "disk")
 DEFAULT_STATE_FILE = "state/alerts.json"
 MAX_LISTED_UNITS = 10
 
@@ -80,6 +81,36 @@ def services_spec(read_failed_units: Callable[[], list[str]]) -> AlertSpec:
         firing_text=firing,
         resolved_text=lambda _value: "✅ Failed-сервисов больше нет.",
         detail_check="failed_services",
+    )
+
+
+def reboot_spec(read_packages: Callable[[], list[str] | None]) -> AlertSpec:
+    """Pending reboot after updates: fires while the flag exists, resolves at 0."""
+    last_packages: list[str] = []
+
+    def read() -> float:
+        nonlocal last_packages
+        packages = read_packages()
+        last_packages = packages or []
+        return 0.0 if packages is None else 1.0
+
+    def firing(_value: float) -> str:
+        shown = last_packages[:MAX_LISTED_UNITS]
+        lines = ["🔄 Серверу нужна перезагрузка после обновлений."]
+        if shown:
+            lines.append("Пакеты: " + ", ".join(shown))
+            if len(last_packages) > len(shown):
+                lines.append(f"… и ещё {len(last_packages) - len(shown)}")
+        lines.append("Перезагрузите в удобное время; бот ничего не перезагружает.")
+        return "\n".join(lines)
+
+    return AlertSpec(
+        name="reboot",
+        read=read,
+        threshold=1.0,
+        recovery=1.0,
+        firing_text=firing,
+        resolved_text=lambda _value: "✅ Перезагрузка больше не требуется.",
     )
 
 
@@ -172,7 +203,9 @@ def alert_summary(
             name for name, tracker in trackers.items() if tracker.active
         ),
         "thresholds_percent": {
-            spec.name: spec.threshold for spec in specs if spec.name != "services"
+            spec.name: spec.threshold
+            for spec in specs
+            if spec.name in PERCENT_ALERT_NAMES
         },
         "events_since_bot_restart": [dict(event) for event in events],
     }

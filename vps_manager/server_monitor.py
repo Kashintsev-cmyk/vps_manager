@@ -78,6 +78,36 @@ MAX_OUTPUT_CHARS = 12_000
 DEFAULT_CPU_THRESHOLD = 85.0
 DEFAULT_MEMORY_THRESHOLD = 90.0
 DEFAULT_DISK_THRESHOLD = 90.0
+DEFAULT_NETWORK_TARGET = ("1.1.1.1", 53)
+REBOOT_REQUIRED_FILE = "/run/reboot-required"
+MAX_LISTED_PACKAGES_READ = 8192
+_HOSTNAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+_PORT = re.compile(r"[0-9]{1,5}")
+_PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9+.:~-]{0,100}")
+
+
+def monitored_disk_path() -> str:
+    """Directory whose filesystem is watched (DISK_MONITOR_PATH, default "/")."""
+    raw = os.getenv("DISK_MONITOR_PATH", "").strip() or "/"
+    if len(raw) > 4096 or not raw.startswith("/") or not os.path.isdir(raw):
+        raise RuntimeError("DISK_MONITOR_PATH must be an existing absolute directory")
+    return os.path.normpath(raw)
+
+
+def network_check_target() -> tuple[str, int]:
+    """TCP endpoint for the reachability check (NETWORK_CHECK_TARGET=host:port)."""
+    raw = os.getenv("NETWORK_CHECK_TARGET", "").strip()
+    if not raw:
+        return DEFAULT_NETWORK_TARGET
+    host, separator, port_text = raw.rpartition(":")
+    if (
+        not separator
+        or not _HOSTNAME.fullmatch(host)
+        or not _PORT.fullmatch(port_text)
+        or not 1 <= int(port_text) <= 65535
+    ):
+        raise RuntimeError("NETWORK_CHECK_TARGET must look like host:port")
+    return host, int(port_text)
 
 
 def cpu_usage_percent() -> float:
@@ -122,9 +152,9 @@ def memory_usage_percent() -> float:
     return max(0.0, min(100.0, 100.0 * (total - available) / total))
 
 
-def disk_usage_percent(path: str = "/") -> float:
+def disk_usage_percent(path: str | None = None) -> float:
     """Return utilization like `df`: used / (used + space available to users)."""
-    stats = os.statvfs(path)
+    stats = os.statvfs(path or monitored_disk_path())
     used = (stats.f_blocks - stats.f_bfree) * stats.f_frsize
     available = stats.f_bavail * stats.f_frsize
     if used + available <= 0:
@@ -157,7 +187,7 @@ def network_reachability() -> bool:
         return False
 
     try:
-        with socket.create_connection(("1.1.1.1", 53), timeout=2.0):
+        with socket.create_connection(network_check_target(), timeout=2.0):
             return True
     except OSError:
         return False
@@ -187,6 +217,35 @@ def failed_service_names() -> list[str]:
         if fields:
             name = fields[0]
             names.append(name if _UNIT_NAME.fullmatch(name) else "(unrecognized unit)")
+    return names
+
+
+def reboot_required_packages() -> list[str] | None:
+    """Return None when no reboot is pending, else the packages that asked for it.
+
+    Debian and Ubuntu create /run/reboot-required (and a .pkgs list) after
+    updates such as a new kernel. Only the flag and package names are read.
+    """
+    try:
+        os.stat(REBOOT_REQUIRED_FILE)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise RuntimeError("Could not check the reboot-required flag") from None
+    names: list[str] = []
+    try:
+        with open(
+            REBOOT_REQUIRED_FILE + ".pkgs", encoding="utf-8", errors="replace"
+        ) as pkgs_file:
+            lines = pkgs_file.read(MAX_LISTED_PACKAGES_READ).splitlines()
+    except OSError:
+        return names
+    for line in lines:
+        name = line.strip()
+        if name:
+            name = name if _PACKAGE_NAME.fullmatch(name) else "(unrecognized package)"
+            if name not in names:
+                names.append(name)
     return names
 
 

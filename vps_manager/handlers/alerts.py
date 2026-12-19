@@ -12,9 +12,12 @@ from vps_manager.alerts import ALERT_NAMES
 from vps_manager.context import BotContext
 
 USAGE_TEXT = (
-    "Используйте /alerts on|off [cpu|memory|disk|services|all] или /alerts status."
+    "Используйте /alerts on|off [cpu|memory|disk|services|reboot|all] "
+    "или /alerts status."
 )
-UNKNOWN_TYPE_TEXT = "Неизвестный тип. Доступны: cpu, memory, disk, services или all."
+UNKNOWN_TYPE_TEXT = (
+    "Неизвестный тип. Доступны: cpu, memory, disk, services, reboot или all."
+)
 
 
 def register(dispatcher: Dispatcher, ctx: BotContext, alerts: AlertService) -> None:
