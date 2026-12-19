@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import subprocess
-from unittest.mock import Mock
+from types import SimpleNamespace
 
 import pytest
 
@@ -41,14 +41,24 @@ def test_memory_usage_percent_uses_mem_available(
     assert server_monitor.memory_usage_percent() == 75.0
 
 
-def test_disk_usage_percent_reads_mount_usage(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        server_monitor.shutil,
-        "disk_usage",
-        lambda path: Mock(total=1000, used=920, free=80),
-    )
+def test_disk_usage_percent_matches_df_with_reserved_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1000 blocks, 100 free (50 of them usable by non-root): df shows 900/950.
+    stats = SimpleNamespace(f_blocks=1000, f_bfree=100, f_bavail=50, f_frsize=1)
+    monkeypatch.setattr(server_monitor.os, "statvfs", lambda path: stats)
 
-    assert server_monitor.disk_usage_percent("/") == 92.0
+    assert server_monitor.disk_usage_percent("/") == pytest.approx(94.7368, abs=1e-3)
+
+
+def test_disk_usage_percent_rejects_empty_filesystem(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stats = SimpleNamespace(f_blocks=0, f_bfree=0, f_bavail=0, f_frsize=4096)
+    monkeypatch.setattr(server_monitor.os, "statvfs", lambda path: stats)
+
+    with pytest.raises(RuntimeError):
+        server_monitor.disk_usage_percent("/")
 
 
 def test_failed_services_count_uses_fixed_systemctl_command(

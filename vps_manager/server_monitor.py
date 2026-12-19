@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import shutil
+import os
 import socket
 import subprocess  # nosec B404 # used only for fixed, shell-free diagnostics
 import time
@@ -122,9 +122,13 @@ def memory_usage_percent() -> float:
 
 
 def disk_usage_percent(path: str = "/") -> float:
-    """Return disk utilization for a fixed, local mount path."""
-    usage = shutil.disk_usage(path)
-    return usage.used / usage.total * 100
+    """Return utilization like `df`: used / (used + space available to users)."""
+    stats = os.statvfs(path)
+    used = (stats.f_blocks - stats.f_bfree) * stats.f_frsize
+    available = stats.f_bavail * stats.f_frsize
+    if used + available <= 0:
+        raise RuntimeError("Could not read disk usage")
+    return used / (used + available) * 100
 
 
 def system_uptime_seconds() -> float:
