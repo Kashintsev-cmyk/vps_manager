@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+from datetime import UTC, datetime
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatType
@@ -19,6 +20,13 @@ from aiogram.types import (
 )
 from dotenv import load_dotenv
 
+from vps_manager.analysis import (
+    MAX_QUESTION_CHARS,
+    AnalysisConfig,
+    AnalysisError,
+    ask,
+)
+from vps_manager.diagnostics import cleanup_summary, collect_snapshot, format_cleanup
 from vps_manager.server_monitor import (
     DEFAULT_CPU_THRESHOLD,
     DEFAULT_DISK_THRESHOLD,
@@ -29,8 +37,11 @@ from vps_manager.server_monitor import (
     failed_services_count,
     list_checks,
     memory_usage_percent,
+    network_reachability,
     run_check,
+    system_uptime_seconds,
 )
+from vps_manager.telegram_format import render_telegram_html
 
 LOG = logging.getLogger(__name__)
 TELEGRAM_MESSAGE_LIMIT = 3900
@@ -93,6 +104,10 @@ def _keyboard() -> InlineKeyboardMarkup:
         InlineKeyboardButton(text=check.label, callback_data=f"check:{check.id}")
         for check in list_checks()
     ]
+    buttons.append(InlineKeyboardButton(text="Сводка", callback_data="status"))
+    buttons.append(
+        InlineKeyboardButton(text="Кандидаты на очистку", callback_data="cleanup")
+    )
     rows = [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -153,8 +168,13 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
     bot_commands = [
         BotCommand(command="start", description="Открыть меню проверок VPS"),
         BotCommand(command="monitor", description="Показать проверки VPS"),
+        BotCommand(command="status", description="Сводка состояния VPS"),
+        BotCommand(command="disk", description="Проверить диски VPS"),
+        BotCommand(command="services", description="Проверить systemd-службы"),
         BotCommand(command="check", description="Запустить проверку по ID"),
         BotCommand(command="alerts", description="Настроить уведомления"),
+        BotCommand(command="cleanup", description="Найти кандидатов для очистки"),
+        BotCommand(command="analyze", description="ИИ-анализ VPS по запросу"),
     ]
 
     async def register_commands(bot: Bot) -> None:
@@ -183,6 +203,9 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
         )
 
     active_requests: dict[tuple[int, int], int] = {}
+    diagnostic_semaphore = asyncio.Semaphore(1)
+    last_diagnostic_request = 0.0
+    diagnostic_min_interval = 2.0
     alerts_enabled: set[str] = set()
     alert_high_since: dict[str, float | None] = dict.fromkeys(ALERT_NAMES)
     alert_active: dict[str, bool] = dict.fromkeys(ALERT_NAMES, False)
@@ -192,6 +215,8 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
     )
     disk_threshold = _threshold_from_env("DISK_ALERT_THRESHOLD", DEFAULT_DISK_THRESHOLD)
     alert_task: asyncio.Task[None] | None = None
+    analysis_lock = asyncio.Lock()
+    last_analysis_request: float | None = None
 
     def next_request_id(message: Message) -> tuple[tuple[int, int], int]:
         key = (message.chat.id, message.message_id)
@@ -199,9 +224,24 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
         active_requests[key] = request_id
         return key, request_id
 
+    async def wait_for_diagnostic_slot() -> None:
+        nonlocal last_diagnostic_request
+        now = asyncio.get_running_loop().time()
+        delay = diagnostic_min_interval - (now - last_diagnostic_request)
+        if delay > 0:
+            await asyncio.sleep(delay)
+        last_diagnostic_request = asyncio.get_running_loop().time()
+
+    async def run_diagnostic(check_id: str) -> CheckResult:
+        async with diagnostic_semaphore:
+            await wait_for_diagnostic_slot()
+            return await asyncio.to_thread(run_check, check_id)
+
     async def send_result(message: Message, check_id: str) -> None:
-        result = await asyncio.to_thread(run_check, check_id)
-        for chunk in _split_message(_format_result(result)):
+        result = await run_diagnostic(check_id)
+        timestamp = datetime.now(UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+        text = f"Измерено: {timestamp}\n{_format_result(result)}"
+        for chunk in _split_message(text):
             await message.answer(chunk)
 
     async def run_and_edit(message: Message, check_id: str) -> None:
@@ -212,10 +252,11 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
                 f"⏳ Выполняю проверку: {check.label}…",
                 reply_markup=_back_keyboard(),
             )
-            result = await asyncio.to_thread(run_check, check_id)
+            result = await run_diagnostic(check_id)
             if active_requests.get(key) != request_id:
                 return
-            text = _format_result(result)
+            timestamp = datetime.now(UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+            text = f"Измерено: {timestamp}\n{_format_result(result)}"
             if len(text) > TELEGRAM_MESSAGE_LIMIT:
                 text = text[: TELEGRAM_MESSAGE_LIMIT - 30] + "\n… результат сокращён"
             await message.edit_text(text, reply_markup=_back_keyboard())
@@ -243,7 +284,7 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
             await message.answer("Доступ запрещён.")
             return
 
-        action = (command.args or "status").strip().lower()
+        action = (command.args or "").strip().lower() or "status"
         parts = action.split()
         if parts[0] in {"on", "off"}:
             should_enable = parts[0] == "on"
@@ -295,19 +336,19 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
             "cpu": (
                 cpu_usage_percent,
                 cpu_threshold,
-                CPU_ALERT_RECOVERY_THRESHOLD,
+                min(CPU_ALERT_RECOVERY_THRESHOLD, cpu_threshold * 0.95),
                 "%",
             ),
             "memory": (
                 memory_usage_percent,
                 memory_threshold,
-                MEMORY_ALERT_RECOVERY_THRESHOLD,
+                min(MEMORY_ALERT_RECOVERY_THRESHOLD, memory_threshold * 0.95),
                 "%",
             ),
             "disk": (
                 disk_usage_percent,
                 disk_threshold,
-                DISK_ALERT_RECOVERY_THRESHOLD,
+                min(DISK_ALERT_RECOVERY_THRESHOLD, disk_threshold * 0.95),
                 "%",
             ),
         }
@@ -320,6 +361,7 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
                 try:
                     value = await asyncio.to_thread(reader)
                 except Exception as exc:
+                    alert_high_since[name] = None
                     LOG.error(
                         "Could not sample %s for alert (%s)", name, type(exc).__name__
                     )
@@ -350,6 +392,7 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
                 try:
                     failed = await asyncio.to_thread(failed_services_count)
                 except Exception as exc:
+                    alert_high_since["services"] = None
                     LOG.error(
                         "Could not query failed services for alert (%s)",
                         type(exc).__name__,
@@ -389,6 +432,84 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
     async def monitor_handler(message: Message) -> None:
         await send_menu(message)
 
+    async def handle_direct_check(message: Message, check_id: str) -> None:
+        if message.chat.type != ChatType.PRIVATE or not await is_allowed(
+            message.from_user.id if message.from_user else None,
+            message.chat.id,
+            message.chat.type,
+        ):
+            await message.answer("Доступ запрещён.")
+            return
+        if check_id not in {check.id for check in list_checks()}:
+            await message.answer("Проверка недоступна.")
+            return
+        try:
+            await send_result(message, check_id)
+        except Exception:
+            await message.answer(_log_diagnostic_failure(check_id))
+
+    @dispatcher.message(Command("disk"))
+    async def disk_handler(message: Message) -> None:
+        await handle_direct_check(message, "disk")
+
+    @dispatcher.message(Command("services"))
+    async def services_handler(message: Message) -> None:
+        await handle_direct_check(message, "failed_services")
+
+    async def handle_status(message: Message, *, actor_id: int | None = None) -> None:
+        nonlocal last_diagnostic_request
+        if message.chat.type != ChatType.PRIVATE or not await is_allowed(
+            actor_id
+            if actor_id is not None
+            else (message.from_user.id if message.from_user else None),
+            message.chat.id,
+            message.chat.type,
+        ):
+            await message.answer("Доступ запрещён.")
+            return
+        measured_at = datetime.now(UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+        metrics = (
+            ("CPU", cpu_usage_percent, "%"),
+            ("RAM", memory_usage_percent, "%"),
+            ("Диск /", disk_usage_percent, "%"),
+            ("Uptime", system_uptime_seconds, "с"),
+        )
+        lines = [f"Состояние локального VPS · измерено {measured_at}"]
+        async with diagnostic_semaphore:
+            await wait_for_diagnostic_slot()
+            try:
+                for label, reader, unit in metrics:
+                    try:
+                        value = await asyncio.to_thread(reader)
+                    except Exception as exc:
+                        LOG.error(
+                            "Could not sample %s for status (%s)",
+                            label,
+                            type(exc).__name__,
+                        )
+                        lines.append(f"{label}: ошибка измерения")
+                    else:
+                        lines.append(f"{label}: {value:.1f}{unit}")
+                try:
+                    reachable = await asyncio.to_thread(network_reachability)
+                except Exception as exc:
+                    LOG.error(
+                        "Could not sample network status (%s)", type(exc).__name__
+                    )
+                    lines.append("Сеть: ошибка проверки")
+                else:
+                    lines.append(f"Сеть: {'доступна' if reachable else 'недоступна'}")
+            finally:
+                last_diagnostic_request = asyncio.get_running_loop().time()
+        text = "\n".join(lines)
+        if len(text) > TELEGRAM_MESSAGE_LIMIT:
+            text = text[: TELEGRAM_MESSAGE_LIMIT - 30] + "\n… результат сокращён"
+        await message.answer(text)
+
+    @dispatcher.message(Command("status"))
+    async def status_handler(message: Message) -> None:
+        await handle_status(message)
+
     @dispatcher.message(Command("check"))
     async def check_handler(message: Message, command: CommandObject) -> None:
         if not await is_allowed(
@@ -402,7 +523,10 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
         if check_id not in {check.id for check in list_checks()}:
             await message.answer("Неизвестная проверка. Используйте /monitor.")
             return
-        await send_result(message, check_id)
+        try:
+            await send_result(message, check_id)
+        except Exception:
+            await message.answer(_log_diagnostic_failure(check_id))
 
     @dispatcher.callback_query(F.data.startswith("check:"))
     async def check_callback(query: CallbackQuery) -> None:
@@ -430,6 +554,19 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
                 "Сообщение недоступно. Отправьте /monitor.", show_alert=True
             )
 
+    @dispatcher.callback_query(F.data == "status")
+    async def status_callback(query: CallbackQuery) -> None:
+        if not query.message or not isinstance(query.message, Message):
+            await query.answer("Сообщение недоступно.", show_alert=True)
+            return
+        if not await is_allowed(
+            query.from_user.id, query.message.chat.id, query.message.chat.type
+        ):
+            await query.answer("Доступ запрещён.", show_alert=True)
+            return
+        await query.answer()
+        await handle_status(query.message, actor_id=query.from_user.id)
+
     @dispatcher.callback_query(F.data == "menu")
     async def menu_callback(query: CallbackQuery) -> None:
         if not query.message or not isinstance(query.message, Message):
@@ -455,6 +592,90 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
                 "Сообщение недоступно. Отправьте /monitor.", show_alert=True
             )
 
+    async def send_cleanup(message: Message, actor_id: int | None) -> None:
+        if not await is_allowed(actor_id, message.chat.id, message.chat.type):
+            await message.answer("Доступ запрещён.")
+            return
+        try:
+            async with diagnostic_semaphore:
+                await wait_for_diagnostic_slot()
+                rows = await asyncio.to_thread(cleanup_summary)
+            await message.answer(format_cleanup(rows))
+        except Exception:
+            await message.answer(_log_diagnostic_failure("cleanup"))
+
+    @dispatcher.message(Command("cleanup"))
+    async def cleanup_handler(message: Message) -> None:
+        await send_cleanup(message, message.from_user.id if message.from_user else None)
+
+    @dispatcher.callback_query(F.data == "cleanup")
+    async def cleanup_callback(query: CallbackQuery) -> None:
+        if not isinstance(query.message, Message) or not await is_allowed(
+            query.from_user.id, query.message.chat.id, query.message.chat.type
+        ):
+            await query.answer("Доступ запрещён.", show_alert=True)
+            return
+        await query.answer()
+        await send_cleanup(query.message, query.from_user.id)
+
+    @dispatcher.message(Command("analyze"))
+    async def analyze_handler(message: Message, command: CommandObject) -> None:
+        nonlocal last_analysis_request
+        if not await is_allowed(
+            message.from_user.id if message.from_user else None,
+            message.chat.id,
+            message.chat.type,
+        ):
+            await message.answer("Доступ запрещён.")
+            return
+        question = (command.args or "").strip()
+        if not question:
+            await message.answer(
+                "Пример: /analyze Почему VPS тормозит?\n"
+                "Вопрос и обезличенная сводка метрик передаются настроенной LLM. "
+                "Не указывайте токены, пароли или другую личную информацию."
+            )
+            return
+        if len(question) > MAX_QUESTION_CHARS:
+            await message.answer("Слишком длинный вопрос (максимум 1000 символов).")
+            return
+        try:
+            config = AnalysisConfig.from_env()
+        except AnalysisError as exc:
+            await message.answer(str(exc))
+            return
+        if config is None:
+            await message.answer("LLM не включена. Настройте её в .env.")
+            return
+        now = asyncio.get_running_loop().time()
+        if analysis_lock.locked() or (
+            last_analysis_request is not None and now - last_analysis_request < 60
+        ):
+            await message.answer("Анализ уже выполняется или ещё действует лимит 60 с.")
+            return
+        async with analysis_lock:
+            last_analysis_request = now
+            await message.answer(
+                "⏳ Собираю обезличенную сводку и отправляю её вместе с вопросом "
+                "настроенной модели…"
+            )
+            try:
+                async with diagnostic_semaphore:
+                    await wait_for_diagnostic_slot()
+                    snapshot = await asyncio.to_thread(collect_snapshot)
+                answer = await ask(config, question, snapshot)
+            except AnalysisError as exc:
+                await message.answer(str(exc))
+                return
+            except Exception:
+                await message.answer(_log_diagnostic_failure("analyze"))
+                return
+            for chunk in _split_message(
+                "ИИ-рекомендация; проверьте перед применением. "
+                "Бот ничего не изменял.\n\n" + answer
+            ):
+                await message.answer(render_telegram_html(chunk), parse_mode="HTML")
+
     @dispatcher.message()
     async def fallback_handler(message: Message) -> None:
         if await is_allowed(
@@ -462,7 +683,10 @@ def create_dispatcher(allowed_user_ids: frozenset[int], bot: Bot) -> Dispatcher:
             message.chat.id,
             message.chat.type,
         ):
-            await message.answer("Используйте /monitor, чтобы выбрать проверку.")
+            await message.answer(
+                "Используйте /monitor для проверки, /cleanup для кандидатов на очистку "
+                "или /analyze <вопрос> для ИИ-анализа."
+            )
         else:
             await message.answer("Доступ запрещён.")
 

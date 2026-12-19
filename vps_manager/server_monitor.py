@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import socket
 import subprocess  # nosec B404 # used only for fixed, shell-free diagnostics
 import time
 from dataclasses import dataclass
@@ -97,7 +98,8 @@ def _cpu_times(line: str) -> tuple[int, ...]:
 
 
 def _cpu_percent_from_times(first: tuple[int, ...], second: tuple[int, ...]) -> float:
-    total_delta = sum(second) - sum(first)
+    # guest and guest_nice are already included in user and nice.
+    total_delta = sum(second[:8]) - sum(first[:8])
     idle_delta = (second[3] + second[4]) - (first[3] + first[4])
     if total_delta <= 0:
         return 0.0
@@ -114,7 +116,7 @@ def memory_usage_percent() -> float:
                 values[key] = int(value.strip().split()[0])
     total = values.get("MemTotal", 0)
     available = values.get("MemAvailable", 0)
-    if total <= 0:
+    if total <= 0 or "MemAvailable" not in values:
         raise RuntimeError("Could not read memory totals from /proc/meminfo")
     return max(0.0, min(100.0, 100.0 * (total - available) / total))
 
@@ -123,6 +125,37 @@ def disk_usage_percent(path: str = "/") -> float:
     """Return disk utilization for a fixed, local mount path."""
     usage = shutil.disk_usage(path)
     return usage.used / usage.total * 100
+
+
+def system_uptime_seconds() -> float:
+    """Return uptime from the kernel monotonic clock."""
+    try:
+        with open("/proc/uptime", encoding="ascii") as uptime_file:
+            value = uptime_file.readline().split()[0]
+        return float(value)
+    except (OSError, ValueError, IndexError):
+        raise RuntimeError("Could not read system uptime") from None
+
+
+def network_reachability() -> bool:
+    """Check the configured network route using a bounded TCP attempt."""
+    try:
+        with open("/proc/net/route", encoding="ascii") as route_file:
+            routes = [line.split() for line in route_file.readlines()[1:]]
+        has_default_route = any(
+            len(fields) > 7 and fields[1] == "00000000" and int(fields[3], 16) & 1
+            for fields in routes
+        )
+    except (OSError, ValueError):
+        raise RuntimeError("Could not read local network routes") from None
+    if not has_default_route:
+        return False
+
+    try:
+        with socket.create_connection(("1.1.1.1", 53), timeout=2.0):
+            return True
+    except OSError:
+        return False
 
 
 def failed_services_count() -> int:

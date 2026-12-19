@@ -62,3 +62,9 @@ def test_failed_services_count_uses_fixed_systemctl_command(
     )
 
     assert server_monitor.failed_services_count() == 1
+
+
+def test_cpu_usage_does_not_double_count_guest_time() -> None:
+    first = (100, 0, 0, 900, 0, 0, 0, 0, 20, 0)
+    second = (150, 0, 0, 950, 0, 0, 0, 0, 70, 0)
+    assert _cpu_percent_from_times(first, second) == 50.0
