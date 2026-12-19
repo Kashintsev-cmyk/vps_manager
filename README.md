@@ -164,7 +164,7 @@ flowchart LR
     ruff format --check .   # форматирование
     mypy                    # типы (конфиг в pyproject.toml)
     pytest -q --cov --cov-report=term-missing  # тесты + покрытие
-    bandit -q -r .                 # анализ безопасности
+    bandit -q -r vps_manager       # анализ безопасности (как в CI)
     pip-audit -r requirements-dev.txt  # уязвимости зависимостей
     python -m build                # сборка дистрибутива
 
