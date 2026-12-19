@@ -1,7 +1,7 @@
 [project]
 name = "vps_manager"
 version = "0.1.0"
-description = ""
+description = "Read-only Telegram monitoring bot for a single VPS"
 requires-python = ">=3.12"
 dependencies = [
     "aiogram>=3.13,<4",
