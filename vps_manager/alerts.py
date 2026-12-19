@@ -14,6 +14,7 @@ from pathlib import Path
 LOG = logging.getLogger(__name__)
 ALERT_NAMES = ("cpu", "memory", "disk", "services")
 DEFAULT_STATE_FILE = "state/alerts.json"
+MAX_LISTED_UNITS = 10
 
 
 @dataclass(frozen=True)
@@ -48,16 +49,32 @@ def percent_spec(
     )
 
 
-def services_spec(read_failed_count: Callable[[], int]) -> AlertSpec:
+def services_spec(read_failed_units: Callable[[], list[str]]) -> AlertSpec:
     """Failed systemd units: fires at 1 or more, resolves at 0."""
+    last_units: list[str] = []
+
+    def read() -> float:
+        nonlocal last_units
+        last_units = read_failed_units()
+        return float(len(last_units))
+
+    def firing(value: float) -> str:
+        shown = last_units[:MAX_LISTED_UNITS]
+        lines = [f"⚠️ Юнитов systemd в состоянии failed: {int(value)}"]
+        lines.extend(f"• {name}" for name in shown)
+        if len(last_units) > len(shown):
+            lines.append(f"… и ещё {len(last_units) - len(shown)}")
+        lines.append(
+            "Подробности вручную: systemctl status ИМЯ, journalctl -u ИМЯ -n 50"
+        )
+        return "\n".join(lines)
+
     return AlertSpec(
         name="services",
-        read=lambda: float(read_failed_count()),
+        read=read,
         threshold=1.0,
         recovery=1.0,
-        firing_text=lambda value: (
-            f"⚠️ В состоянии failed обнаружено служб: {int(value)}."
-        ),
+        firing_text=firing,
         resolved_text=lambda _value: "✅ Failed-сервисов больше нет.",
     )
 

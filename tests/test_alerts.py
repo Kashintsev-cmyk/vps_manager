@@ -91,7 +91,7 @@ def test_recovery_threshold_is_capped_below_threshold() -> None:
 
 
 def test_services_fire_on_failed_units_and_resolve_at_zero() -> None:
-    spec = services_spec(lambda: 0)
+    spec = services_spec(lambda: [])
     tracker = AlertTracker(CONFIRM)
 
     assert tracker.update(spec, 2.0, now=0.0) is None

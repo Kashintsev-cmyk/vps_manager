@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 import subprocess  # nosec B404 # used only for fixed, shell-free diagnostics
 import time
@@ -162,10 +163,13 @@ def network_reachability() -> bool:
         return False
 
 
-def failed_services_count() -> int:
-    """Return the number of failed systemd units without invoking a shell."""
+_UNIT_NAME = re.compile(r"[A-Za-z0-9:_.@\\-]{1,200}")
+
+
+def failed_service_names() -> list[str]:
+    """Return failed systemd unit names without invoking a shell."""
     completed = subprocess.run(  # nosec B603 # fixed diagnostic argv
-        ("systemctl", "--failed", "--no-legend", "--no-pager"),
+        ("systemctl", "--failed", "--no-legend", "--no-pager", "--plain"),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         check=False,
@@ -177,7 +181,18 @@ def failed_services_count() -> int:
     )
     if completed.returncode != 0:
         raise RuntimeError("Could not query failed systemd units")
-    return sum(bool(line.strip()) for line in completed.stdout.splitlines())
+    names: list[str] = []
+    for line in completed.stdout.splitlines():
+        fields = line.split()
+        if fields:
+            name = fields[0]
+            names.append(name if _UNIT_NAME.fullmatch(name) else "(unrecognized unit)")
+    return names
+
+
+def failed_services_count() -> int:
+    """Return the number of failed systemd units."""
+    return len(failed_service_names())
 
 
 def list_checks() -> tuple[Check, ...]:

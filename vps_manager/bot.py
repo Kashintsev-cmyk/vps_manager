@@ -46,7 +46,7 @@ from vps_manager.server_monitor import (
     CheckResult,
     cpu_usage_percent,
     disk_usage_percent,
-    failed_services_count,
+    failed_service_names,
     list_checks,
     memory_usage_percent,
     network_reachability,
@@ -365,7 +365,7 @@ def create_dispatcher(
                 disk_threshold,
                 DISK_ALERT_RECOVERY_THRESHOLD,
             ),
-            services_spec(failed_services_count),
+            services_spec(failed_service_names),
         ]
 
     async def alert_loop() -> None:
