@@ -27,6 +27,7 @@ class AlertSpec:
     recovery: float  # resolves when value < recovery (hysteresis)
     firing_text: Callable[[float], str]
     resolved_text: Callable[[float], str]
+    detail_check: str = ""  # read-only check id behind the "Подробнее" button
 
 
 def percent_spec(
@@ -34,6 +35,7 @@ def percent_spec(
     read: Callable[[], float],
     threshold: float,
     recovery_limit: float,
+    detail_check: str = "",
 ) -> AlertSpec:
     """Percent-based rule (CPU, RAM, disk) with a recovery margin below threshold."""
     return AlertSpec(
@@ -41,6 +43,7 @@ def percent_spec(
         read=read,
         threshold=threshold,
         recovery=min(recovery_limit, threshold * 0.95),
+        detail_check=detail_check,
         firing_text=lambda value: (
             f"⚠️ {name.upper()} выше порога: {value:.1f}% "
             f"(порог {threshold:g}%, не менее 5 минут)."
@@ -76,6 +79,7 @@ def services_spec(read_failed_units: Callable[[], list[str]]) -> AlertSpec:
         recovery=1.0,
         firing_text=firing,
         resolved_text=lambda _value: "✅ Failed-сервисов больше нет.",
+        detail_check="failed_services",
     )
 
 

@@ -39,6 +39,7 @@ from vps_manager.analysis import (
     ask,
 )
 from vps_manager.diagnostics import cleanup_summary, collect_snapshot, format_cleanup
+from vps_manager.heartbeat import HeartbeatConfig, heartbeat_loop
 from vps_manager.server_monitor import (
     DEFAULT_CPU_THRESHOLD,
     DEFAULT_DISK_THRESHOLD,
@@ -126,6 +127,15 @@ def _keyboard() -> InlineKeyboardMarkup:
 def _back_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu")]]
+    )
+
+
+def _detail_keyboard(check_id: str) -> InlineKeyboardMarkup:
+    """The "Подробнее" button under an alert: runs one read-only check."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Подробнее", callback_data=f"detail:{check_id}")]
+        ]
     )
 
 
@@ -230,6 +240,8 @@ def create_dispatcher(
     )
     disk_threshold = _threshold_from_env("DISK_ALERT_THRESHOLD", DEFAULT_DISK_THRESHOLD)
     alert_task: asyncio.Task[None] | None = None
+    heartbeat_config = HeartbeatConfig.from_env()
+    heartbeat_task: asyncio.Task[None] | None = None
     analysis_lock = asyncio.Lock()
     alert_events: deque[dict[str, object]] = deque(maxlen=20)
     last_analysis_request: float | None = None
@@ -351,19 +363,25 @@ def create_dispatcher(
     def alert_specs() -> list[AlertSpec]:
         return [
             percent_spec(
-                "cpu", cpu_usage_percent, cpu_threshold, CPU_ALERT_RECOVERY_THRESHOLD
+                "cpu",
+                cpu_usage_percent,
+                cpu_threshold,
+                CPU_ALERT_RECOVERY_THRESHOLD,
+                detail_check="top_cpu",
             ),
             percent_spec(
                 "memory",
                 memory_usage_percent,
                 memory_threshold,
                 MEMORY_ALERT_RECOVERY_THRESHOLD,
+                detail_check="top_memory",
             ),
             percent_spec(
                 "disk",
                 disk_usage_percent,
                 disk_threshold,
                 DISK_ALERT_RECOVERY_THRESHOLD,
+                detail_check="disk",
             ),
             services_spec(failed_service_names),
         ]
@@ -397,21 +415,39 @@ def create_dispatcher(
                             "value": round(value, 1),
                         }
                     )
-                    await notify_users(notification)
+                    markup = (
+                        _detail_keyboard(spec.detail_check)
+                        if tracker.active and spec.detail_check
+                        else None
+                    )
+                    await notify_users(notification, markup)
+
+    async def notify_users(
+        text: str, reply_markup: InlineKeyboardMarkup | None = None
+    ) -> None:
+        for user_id in allowed_user_ids:
+            try:
+                await bot.send_message(user_id, text, reply_markup=reply_markup)
+            except Exception as exc:
+                LOG.error("Could not send monitoring alert (%s)", type(exc).__name__)
 
     async def restore_alerts(*_: object) -> None:
         nonlocal alert_task
         if alerts_enabled and alert_task is None:
             alert_task = asyncio.create_task(alert_loop())
 
-    dispatcher.startup.register(restore_alerts)
+    async def start_heartbeat(*_: object) -> None:
+        nonlocal heartbeat_task
+        if heartbeat_config is not None and heartbeat_task is None:
+            heartbeat_task = asyncio.create_task(heartbeat_loop(heartbeat_config))
 
-    async def notify_users(text: str) -> None:
-        for user_id in allowed_user_ids:
-            try:
-                await bot.send_message(user_id, text)
-            except Exception as exc:
-                LOG.error("Could not send monitoring alert (%s)", type(exc).__name__)
+    async def announce_start(*_: object) -> None:
+        enabled = ", ".join(sorted(alerts_enabled)) or "нет"
+        await notify_users(f"🟢 Бот запущен. Оповещения: {enabled}.")
+
+    dispatcher.startup.register(restore_alerts)
+    dispatcher.startup.register(start_heartbeat)
+    dispatcher.startup.register(announce_start)
 
     @dispatcher.message(Command("start"))
     async def start_handler(message: Message) -> None:
@@ -542,6 +578,23 @@ def create_dispatcher(
             await query.answer(
                 "Сообщение недоступно. Отправьте /monitor.", show_alert=True
             )
+
+    @dispatcher.callback_query(F.data.startswith("detail:"))
+    async def detail_callback(query: CallbackQuery) -> None:
+        if not isinstance(query.message, Message) or not await is_allowed(
+            query.from_user.id, query.message.chat.id, query.message.chat.type
+        ):
+            await query.answer("Доступ запрещён.", show_alert=True)
+            return
+        check_id = (query.data or "").removeprefix("detail:")
+        if check_id not in {check.id for check in list_checks()}:
+            await query.answer("Неизвестная проверка.", show_alert=True)
+            return
+        await query.answer()
+        try:
+            await send_result(query.message, check_id)
+        except Exception:
+            await query.message.answer(_log_diagnostic_failure(check_id))
 
     @dispatcher.callback_query(F.data == "status")
     async def status_callback(query: CallbackQuery) -> None:
@@ -683,11 +736,13 @@ def create_dispatcher(
             await message.answer("Доступ запрещён.")
 
     async def shutdown_alert_task(*_: object) -> None:
-        nonlocal alert_task
-        if alert_task is not None:
-            alert_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await alert_task
+        nonlocal alert_task, heartbeat_task
+        for task in (alert_task, heartbeat_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        heartbeat_task = None
 
     dispatcher.shutdown.register(shutdown_alert_task)
     return dispatcher
